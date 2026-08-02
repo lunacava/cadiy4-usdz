@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+
+# conversion output
+*.usdz
+*.usdc
+*.usda
+textures/
+!docs/**
