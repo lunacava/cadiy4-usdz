@@ -62,12 +62,27 @@ test-shelf                 0  True  -
 
 ## Viewing in AR
 
-1. Convert, then AirDrop the `.usdz` to an iPhone or iPad.
-2. Tap it in Files — Quick Look opens it, and the **AR** button places it in the room.
+No app required — Quick Look is built into iOS:
 
-The model is emitted with `metersPerUnit = 1` and its origin at the centre of its
-footprint on the ground plane (`minY = 0`), so AR Quick Look drops it onto the
-detected floor at true size rather than floating or half-buried.
+1. Convert, then get the `.usdz` onto the device (AirDrop, iCloud Drive, or a
+   cable copy into the Files app).
+2. **Open the `.usdz` directly in Files.** Tapping it opens Quick Look, and the
+   **AR** button drops it into the room.
+
+| generated wood grain | flat colour (`--no-texture`) | walk-up scale |
+|---|---|---|
+| ![grain](docs/ar/ar-quick-look-grain.jpg) | ![flat](docs/ar/ar-quick-look-flat.jpg) | ![scale](docs/ar/ar-quick-look-scale.jpg) |
+
+Those are unretouched Quick Look screenshots of a converted scene on an iPhone.
+Worth noting in them: the metallic pipes pick up a specular streak from the
+room's real lighting, the grain runs lengthwise along each board with irregular
+ring spacing, and the cart sits *on* the floor at roughly hip height (0.95 m) —
+not floating, not sunk, not doll-sized.
+
+That last part is deliberate. The model is emitted with `metersPerUnit = 1` and
+its origin at the centre of its footprint on the ground plane (`minY = 0`), so
+AR Quick Look plants it on the detected floor at true size. Getting either wrong
+is the usual reason a converted model shows up buried or metres wide.
 
 To load it yourself instead of using Quick Look:
 
@@ -78,8 +93,8 @@ let entity = try await Entity(contentsOf: url)
 // SceneKit
 let scene = try SCNScene(url: url)
 
-// QuickLook preview controller
-let item = QLPreviewItem(fileAt: url)   // or QLPreviewController + data source
+// AR Quick Look via QLPreviewController: return this from your data source
+let item = ARQuickLookPreviewItem(fileAt: url)
 ```
 
 ## The `.cadiy4` format
@@ -208,6 +223,7 @@ verify.sh                    convert the fixture, then check it loads in SceneKi
 samples/make_fixture.py      generates the fixture below
 samples/test-shelf.cadiy4    fixture: pipe shelf, 21 objects, all types covered
 docs/preview.png             rendered output
+docs/ar/                     Quick Look screenshots from a device
 ```
 
 `test-shelf.cadiy4` is **synthetic** — written from the format notes above by
@@ -242,3 +258,10 @@ affiliated with this project. The format support here is the result of inspectin
 a file, not of any published specification. Model data you convert stays yours;
 note that sample designs bundled with caDIY3D are the vendor's copyright and
 carry no redistribution grant, which is why no such file is included here.
+
+The `docs/ar/` screenshots show a caDIY3D sample design (a single-pipe wagon)
+converted and previewed on a device. They are included as documentation of what
+the converter produces — the underlying design remains the vendor's, and the
+`.cadiy4` source is deliberately **not** in this repository for the reason above.
+If you want to reproduce these shots, build any equivalent scene in caDIY3D, or
+run `verify.sh` against the synthetic fixture.
