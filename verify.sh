@@ -6,8 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 SAMPLE=samples/test-shelf.cadiy4
-OUT=$(mktemp -d)/shelf.usdz
-trap 'rm -rf "$(dirname "$OUT")"' EXIT
+TMP=$(mktemp -d)
+OUT=$TMP/shelf.usdz
+MERGED_OUT=$TMP/shelf-merged.usdz
+trap 'rm -rf "$TMP"' EXIT
 
 [ -f "$SAMPLE" ] || python3 samples/make_fixture.py
 
@@ -15,18 +17,21 @@ echo "== convert + usdchecker --arkit"
 python3 cadiy4_to_usdz.py "$SAMPLE" -o "$OUT" --check 2>&1 \
   | grep -v 'Coding Error\|connectableAPIBehavior'
 
-# Expected object count is whatever the converter reported it wrote.
+# Expected geometry count is whatever the converter reported it wrote.
 EXPECTED=$(python3 cadiy4_to_usdz.py "$SAMPLE" -o "$OUT" 2>/dev/null \
-  | sed -n 's/^  \([0-9]*\) objects.*/\1/p')
+  | sed -n 's/.* \([0-9]*\) output meshes/\1/p')
 
-echo
-echo "== SceneKit load (expecting $EXPECTED geometry nodes)"
-if ! command -v swift >/dev/null; then
-  echo "swift not found; skipping load test (macOS + Xcode CLT required)"
-  exit 0
-fi
+scene_check() {
+  local file=$1
+  local expected=$2
+  echo
+  echo "== SceneKit load (expecting $expected geometry nodes)"
+  if ! command -v swift >/dev/null; then
+    echo "swift not found; skipping load test (macOS + Xcode CLT required)"
+    return
+  fi
 
-swift - "$OUT" "$EXPECTED" <<'SWIFT'
+  swift - "$file" "$expected" <<'SWIFT'
 import Foundation
 import SceneKit
 
@@ -58,3 +63,17 @@ if abs(mn.y) > 0.001 {
 print(ok ? "PASS" : "FAIL")
 exit(ok ? 0 : 1)
 SWIFT
+}
+
+scene_check "$OUT" "$EXPECTED"
+
+echo
+echo "== merged conversion"
+python3 cadiy4_to_usdz.py "$SAMPLE" -o "$MERGED_OUT" \
+  --merge-by-material --check 2>&1 \
+  | grep -v 'Coding Error\|connectableAPIBehavior'
+
+MERGED_EXPECTED=$(python3 cadiy4_to_usdz.py "$SAMPLE" -o "$MERGED_OUT" \
+  --merge-by-material 2>/dev/null \
+  | sed -n 's/.* \([0-9]*\) output meshes/\1/p')
+scene_check "$MERGED_OUT" "$MERGED_EXPECTED"

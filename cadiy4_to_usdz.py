@@ -85,6 +85,39 @@ def normalize_quat(q):
     return (w / n, x / n, y / n, z / n)  # USD writes quats real-first
 
 
+def transform_points(points, translate, quat_xyzw, scale):
+    """Bake translate * orient * scale into a sequence of points."""
+    rotation = quat_to_matrix(*quat_xyzw)
+    tx, ty, tz = translate
+    sx, sy, sz = scale
+    transformed = []
+    for px, py, pz in points:
+        px, py, pz = px * sx, py * sy, pz * sz
+        transformed.append((
+            rotation[0][0] * px + rotation[0][1] * py + rotation[0][2] * pz + tx,
+            rotation[1][0] * px + rotation[1][1] * py + rotation[1][2] * pz + ty,
+            rotation[2][0] * px + rotation[2][1] * py + rotation[2][2] * pz + tz,
+        ))
+    return transformed
+
+
+def transform_normals(normals, quat_xyzw, scale):
+    """Bake orient * inverse-transpose(scale) into normals."""
+    rotation = quat_to_matrix(*quat_xyzw)
+    inverse_scale = tuple(1.0 / value if abs(value) > 1e-12 else 0.0
+                          for value in scale)
+    transformed = []
+    for nx, ny, nz in normals:
+        nx, ny, nz = nx * inverse_scale[0], ny * inverse_scale[1], nz * inverse_scale[2]
+        rx = rotation[0][0] * nx + rotation[0][1] * ny + rotation[0][2] * nz
+        ry = rotation[1][0] * nx + rotation[1][1] * ny + rotation[1][2] * nz
+        rz = rotation[2][0] * nx + rotation[2][1] * ny + rotation[2][2] * nz
+        length = math.sqrt(rx * rx + ry * ry + rz * rz)
+        transformed.append((rx / length, ry / length, rz / length)
+                           if length > 1e-12 else (0.0, 1.0, 0.0))
+    return transformed
+
+
 def vec3(d):
     return (float(d.get("x", 0.0)), float(d.get("y", 0.0)), float(d.get("z", 0.0)))
 
@@ -470,7 +503,8 @@ class UsdWriter:
         return out
 
 
-def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
+def build_usda(doc, skip_layer_names, recenter, wood_texture=None,
+               merge_by_material=False):
     layers = {l["id"]: l for l in doc.get("layers", [])}
     mesh_table = {m["meshId"]: m for m in doc.get("polygonMeshTable", [])}
 
@@ -495,11 +529,62 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
     w = UsdWriter()
     body_lines = []    # /Root/Geometry contents
     used_names = {}
+    merge_groups = {}
+    output_meshes = 0
 
     def unique(base):
         n = used_names.get(base, 0)
         used_names[base] = n + 1
         return base if n == 0 else f"{base}_{n}"
+
+    def add_mesh(prim, points, counts, indices, normals, st, material,
+                 translate, quat_xyzw, scale, merge_safe=True):
+        nonlocal output_meshes
+        w.account(points, translate, quat_xyzw, scale)
+
+        if merge_by_material and merge_safe:
+            key = (material, normals is not None, st is not None)
+            group = merge_groups.setdefault(key, {
+                "points": [], "counts": [], "indices": [],
+                "normals": [] if normals is not None else None,
+                "st": [] if st is not None else None,
+            })
+            index_offset = len(group["points"])
+            group["points"].extend(transform_points(
+                points, translate, quat_xyzw, scale))
+            group["counts"].extend(counts)
+            group["indices"].extend(index + index_offset for index in indices)
+            if normals is not None:
+                group["normals"].extend(transform_normals(normals, quat_xyzw, scale))
+            if st is not None:
+                group["st"].extend(st)
+            return
+
+        qw, qx, qy, qz = normalize_quat({
+            "x": quat_xyzw[0], "y": quat_xyzw[1],
+            "z": quat_xyzw[2], "w": quat_xyzw[3],
+        })
+        body_lines.extend(UsdWriter.mesh_header(prim, 8, material))
+        body_lines.append("        {")
+        body_lines.extend(UsdWriter.mesh_body(
+            points, counts, indices, normals, 12, material, st=st))
+        body_lines.append(
+            f"            float3 xformOp:translate = ({fmt(translate[0])}, "
+            f"{fmt(translate[1])}, {fmt(translate[2])})")
+        body_lines.append(
+            f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, "
+            f"{fmt(qy)}, {fmt(qz)})")
+        order = ["xformOp:translate", "xformOp:orient"]
+        if scale != (1.0, 1.0, 1.0):
+            body_lines.append(
+                f"            float3 xformOp:scale = ({fmt(scale[0])}, "
+                f"{fmt(scale[1])}, {fmt(scale[2])})")
+            order.append("xformOp:scale")
+        body_lines.append(
+            '            uniform token[] xformOpOrder = ['
+            + ", ".join(f'"{op}"' for op in order) + "]")
+        body_lines.append("        }")
+        output_meshes += 1
 
     for obj in objects:
         otype = obj.get("type")
@@ -507,7 +592,6 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
         pos = vec3(obj.get("position", {}))
         q = obj.get("quaternion", {})
         quat_xyzw = (q.get("x", 0.0), q.get("y", 0.0), q.get("z", 0.0), q.get("w", 1.0))
-        qw, qx, qy, qz = normalize_quat(q)
         col = obj.get("color", {})
         color = (float(col.get("r", 0.8)), float(col.get("g", 0.8)), float(col.get("b", 0.8)))
         rough, metal = material_params(obj)
@@ -538,16 +622,8 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
             ext = [max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)]
             scale = tuple(size[i] / ext[i] if ext[i] > 1e-9 and size[i] > 0 else 1.0
                           for i in range(3))
-            w.account(pts, pos, quat_xyzw, scale)
-
-            body_lines.extend(UsdWriter.mesh_header(prim, 8, mat))
-            body_lines.append("        {")
-            body_lines.extend(UsdWriter.mesh_body(pts, counts, indices, normals, 12, mat))
-            body_lines.append(f"            float3 xformOp:translate = ({fmt(pos[0])}, {fmt(pos[1])}, {fmt(pos[2])})")
-            body_lines.append(f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, {fmt(qy)}, {fmt(qz)})")
-            body_lines.append(f"            float3 xformOp:scale = ({fmt(scale[0])}, {fmt(scale[1])}, {fmt(scale[2])})")
-            body_lines.append('            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]')
-            body_lines.append("        }")
+            add_mesh(prim, pts, counts, indices, normals, None, mat,
+                     pos, quat_xyzw, scale, merge_safe=False)
             continue
 
         if otype == "lumber":
@@ -567,14 +643,20 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
         else:
             continue
 
-        w.account(pts, pos, quat_xyzw, (1.0, 1.0, 1.0))
-        body_lines.extend(UsdWriter.mesh_header(prim, 8, mat))
-        body_lines.append("        {")
-        body_lines.extend(UsdWriter.mesh_body(pts, counts, indices, None, 12, mat, st=st))
-        body_lines.append(f"            float3 xformOp:translate = ({fmt(pos[0])}, {fmt(pos[1])}, {fmt(pos[2])})")
-        body_lines.append(f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, {fmt(qy)}, {fmt(qz)})")
-        body_lines.append('            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]')
-        body_lines.append("        }")
+        add_mesh(prim, pts, counts, indices, None, st, mat,
+                 pos, quat_xyzw, (1.0, 1.0, 1.0),
+                 merge_safe=not bool(obj.get("edgeCuts")))
+
+    if merge_by_material:
+        for index, ((material, _, _), group) in enumerate(merge_groups.items()):
+            prim = f"Merged_{material}_{index:02d}"
+            body_lines.extend(UsdWriter.mesh_header(prim, 8, material))
+            body_lines.append("        {")
+            body_lines.extend(UsdWriter.mesh_body(
+                group["points"], group["counts"], group["indices"],
+                group["normals"], 12, material, st=group["st"]))
+            body_lines.append("        }")
+        output_meshes += len(merge_groups)
 
     if not body_lines:
         raise SystemExit("no renderable geometry found in this .cadiy4 file")
@@ -612,6 +694,7 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
     stats = {
         "objects": len(objects),
         "meshes": len(w.protos),
+        "output_meshes": output_meshes,
         "materials": len(w.materials),
         "skipped": skipped,
         "size": tuple(w.bounds_max[i] - w.bounds_min[i] for i in range(3)),
@@ -691,6 +774,9 @@ def main():
     ap.add_argument("--no-texture", action="store_true",
                     help="use flat colours instead of generated wood grain on "
                          "lumber (textureId 1); the .cadiy4 file ships no images")
+    ap.add_argument("--merge-by-material", action="store_true",
+                    help="bake object transforms and merge meshes that share "
+                         "material and vertex-attribute layout")
     ap.add_argument("--keep-usda", action="store_true",
                     help="also write a human-readable .usda next to the .usdz")
     ap.add_argument("--check", action="store_true",
@@ -735,12 +821,14 @@ def main():
                 make_wood_texture(dst),
             )
 
-    usda, stats = build_usda(doc, skip, not args.no_recenter, wood_texture)
+    usda, stats = build_usda(
+        doc, skip, not args.no_recenter, wood_texture,
+        merge_by_material=args.merge_by_material)
 
     out = args.output or os.path.splitext(args.input)[0] + ".usdz"
     print(f"converting {os.path.basename(args.input)}")
     print(f"  {stats['objects']} objects, {stats['meshes']} source meshes, "
-          f"{stats['materials']} materials")
+          f"{stats['materials']} materials, {stats['output_meshes']} output meshes")
     print("  skipped: " + ", ".join(f"{k}={v}" for k, v in stats["skipped"].items()))
     print("  bounds: %.3f x %.3f x %.3f m" % stats["size"])
     path = package_usdz(usda, out, keep_usda=args.keep_usda, textures=textures)

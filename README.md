@@ -11,7 +11,7 @@ real-world scale when opened on an iPhone or iPad.
 ```
 $ python3 cadiy4_to_usdz.py samples/test-shelf.cadiy4 --check
 converting test-shelf.cadiy4
-  18 objects, 1 source meshes, 3 materials
+  18 objects, 1 source meshes, 3 materials, 18 output meshes
   skipped: annotation=2, layer=1, hidden=0, missing_mesh=0
   bounds: 0.600 x 0.519 x 0.300 m
   wrote /path/to/samples/test-shelf.usdz (98 KB)
@@ -42,6 +42,7 @@ python3 cadiy4_to_usdz.py INPUT.cadiy4 [-o OUTPUT.usdz] [options]
 | `--include-doll` | keep the 人型 scale-reference mannequin (dropped by default) |
 | `--skip-layer NAME` | drop another layer by name; repeatable |
 | `--no-texture` | flat colours instead of generated wood grain |
+| `--merge-by-material` | bake transforms and merge compatible meshes by material |
 | `--no-recenter` | keep the file's original origin |
 | `--keep-usda` | also write a readable `.usda` (plus `textures/`) beside the output |
 | `--check` | run `usdchecker --arkit` on the result |
@@ -160,6 +161,16 @@ a deck while still being stable from run to run.
 Use `--no-texture` for flat colour.
 
 ## Implementation notes
+
+**`--merge-by-material` reduces geometry nodes and draw calls.** Object
+transforms are baked into vertices, then meshes are grouped only when their
+material and vertex-attribute layouts match. Polygon meshes and objects carrying
+`edgeCuts` remain separate so the optimisation does not change the converter's
+existing handling of their mesh data or object transforms.
+
+This is intended for large, static AR scenes where hundreds of separately
+addressable parts are unnecessary. Individual parts inside a merged mesh can no
+longer be selected or animated as separate nodes in the resulting USDZ.
 
 **Geometry is duplicated per object, not instanced.** The obvious optimisation
 is to write each `polygonMeshTable` entry once and reference it with
