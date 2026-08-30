@@ -8,6 +8,8 @@ The .cadiy4 container is JSON:
   camera               editor camera (ignored)
   objects[]            scene graph entries, keyed by "type"
                          lumber     axis-aligned board, extents = size (metres)
+                         board      sheet material, extents = size (metres)
+                         steelProfile rectangular section, extents = size (metres)
                          tube       hollow round pipe, bore along local +Z
                          polygon    indexed mesh, looked up via meshRef
                          dimension  annotation (not renderable)
@@ -56,6 +58,9 @@ TUBE_SIDES = 24  # radial segments per pipe; 24 reads as smooth at AR scale
 WOOD_TEXTURE_ID = 1
 WOOD_TILE_METRES = 0.15
 
+BOARD_CUT_CORNERS = [(1, -1), (1, 1), (-1, 1), (-1, -1)]
+LUMBER_CUT_CORNERS = [(-1, 1), (-1, -1), (1, -1), (1, 1)]
+
 
 # --------------------------------------------------------------------------- #
 # small math helpers
@@ -83,6 +88,39 @@ def normalize_quat(q):
     if n < 1e-12:
         return (1.0, 0.0, 0.0, 0.0)
     return (w / n, x / n, y / n, z / n)  # USD writes quats real-first
+
+
+def transform_points(points, translate, quat_xyzw, scale):
+    """Bake translate * orient * scale into a sequence of points."""
+    rotation = quat_to_matrix(*quat_xyzw)
+    tx, ty, tz = translate
+    sx, sy, sz = scale
+    transformed = []
+    for px, py, pz in points:
+        px, py, pz = px * sx, py * sy, pz * sz
+        transformed.append((
+            rotation[0][0] * px + rotation[0][1] * py + rotation[0][2] * pz + tx,
+            rotation[1][0] * px + rotation[1][1] * py + rotation[1][2] * pz + ty,
+            rotation[2][0] * px + rotation[2][1] * py + rotation[2][2] * pz + tz,
+        ))
+    return transformed
+
+
+def transform_normals(normals, quat_xyzw, scale):
+    """Bake orient * inverse-transpose(scale) into face-varying normals."""
+    rotation = quat_to_matrix(*quat_xyzw)
+    sx, sy, sz = scale
+    inverse_scale = tuple(1.0 / v if abs(v) > 1e-12 else 0.0 for v in (sx, sy, sz))
+    transformed = []
+    for nx, ny, nz in normals:
+        nx, ny, nz = nx * inverse_scale[0], ny * inverse_scale[1], nz * inverse_scale[2]
+        rx = rotation[0][0] * nx + rotation[0][1] * ny + rotation[0][2] * nz
+        ry = rotation[1][0] * nx + rotation[1][1] * ny + rotation[1][2] * nz
+        rz = rotation[2][0] * nx + rotation[2][1] * ny + rotation[2][2] * nz
+        length = math.sqrt(rx * rx + ry * ry + rz * rz)
+        transformed.append((rx / length, ry / length, rz / length)
+                           if length > 1e-12 else (0.0, 1.0, 0.0))
+    return transformed
 
 
 def vec3(d):
@@ -153,6 +191,156 @@ def make_box(sx, sy, sz, uv_scale=None, uv_offset=(0.0, 0.0)):
                 st.append((p[u_axis] / uv_scale + uv_offset[0],
                            p[v_axis] / uv_scale + uv_offset[1]))
     return pts, counts, indices, st
+
+
+def _clip_profile_corner(polygon, half_a, half_b, sign_a, sign_b,
+                         dist_a, dist_b):
+    """Clip one corner from a convex 2D profile."""
+    dist_a = min(max(float(dist_a), 0.0), 2.0 * half_a)
+    dist_b = min(max(float(dist_b), 0.0), 2.0 * half_b)
+    if dist_a < 1e-9 or dist_b < 1e-9:
+        return polygon
+
+    def value(point):
+        a, b = point
+        from_a = half_a - sign_a * a
+        from_b = half_b - sign_b * b
+        return from_a / dist_a + from_b / dist_b - 1.0
+
+    clipped = []
+    previous = polygon[-1]
+    previous_value = value(previous)
+    previous_inside = previous_value >= -1e-9
+    for current in polygon:
+        current_value = value(current)
+        current_inside = current_value >= -1e-9
+        if current_inside != previous_inside:
+            denominator = previous_value - current_value
+            t = previous_value / denominator if abs(denominator) > 1e-12 else 0.0
+            clipped.append((
+                previous[0] + (current[0] - previous[0]) * t,
+                previous[1] + (current[1] - previous[1]) * t,
+            ))
+        if current_inside:
+            clipped.append(current)
+        previous = current
+        previous_value = current_value
+        previous_inside = current_inside
+    cleaned = []
+    for point in clipped:
+        if not cleaned or math.dist(point, cleaned[-1]) > 1e-9:
+            cleaned.append(point)
+    if len(cleaned) > 1 and math.dist(cleaned[0], cleaned[-1]) <= 1e-9:
+        cleaned.pop()
+
+    changed = True
+    while changed and len(cleaned) > 3:
+        changed = False
+        for index in range(len(cleaned)):
+            previous = cleaned[index - 1]
+            current = cleaned[index]
+            following = cleaned[(index + 1) % len(cleaned)]
+            cross = ((current[0] - previous[0]) * (following[1] - current[1])
+                     - (current[1] - previous[1]) * (following[0] - current[0]))
+            if abs(cross) <= 1e-10:
+                cleaned.pop(index)
+                changed = True
+                break
+    return cleaned
+
+
+def _face_normal(points, face):
+    p0, p1, p2 = (points[face[i]] for i in range(3))
+    ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+    bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+    return (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+
+
+def make_cut_box(sx, sy, sz, edge_cuts, uv_scale=None, uv_offset=(0.0, 0.0),
+                 corner_signs=BOARD_CUT_CORNERS):
+    """Box with Cadiy edge cuts applied to an extruded convex profile.
+
+    Edges 0-3 cut the Y-Z end profile and edges 4-7 cut the X-Z board
+    profile. Cadiy stores the two distances along the faces adjacent to that
+    edge; clipping the corresponding profile preserves triangular and mitred
+    parts without changing their object transform.
+    """
+    active = [cut for cut in edge_cuts or [] if cut.get("mode") == "cut"]
+    families = {0 if cut.get("edgeIndex", -1) < 4 else 1 for cut in active}
+    if not active or len(families) != 1 or any(c.get("edgeIndex", -1) > 7 for c in active):
+        return make_box(sx, sy, sz, uv_scale=uv_scale, uv_offset=uv_offset)
+
+    family = next(iter(families))
+    if family == 0:
+        extrusion_axis, profile_axes = 0, (1, 2)
+        half_extrusion, half_a, half_b = sx / 2.0, sy / 2.0, sz / 2.0
+    else:
+        extrusion_axis, profile_axes = 1, (0, 2)
+        half_extrusion, half_a, half_b = sy / 2.0, sx / 2.0, sz / 2.0
+
+    polygon = [(-half_a, -half_b), (half_a, -half_b),
+               (half_a, half_b), (-half_a, half_b)]
+    family_offset = 0 if family == 0 else 4
+    for cut in active:
+        corner = cut["edgeIndex"] - family_offset
+        sign_a, sign_b = corner_signs[corner]
+        polygon = _clip_profile_corner(
+            polygon, half_a, half_b, sign_a, sign_b,
+            cut.get("faceADist", 0.0), cut.get("faceBDist", 0.0))
+
+    if len(polygon) < 3:
+        return make_box(sx, sy, sz, uv_scale=uv_scale, uv_offset=uv_offset)
+
+    def point(extrusion, a, b):
+        coordinates = [0.0, 0.0, 0.0]
+        coordinates[extrusion_axis] = extrusion
+        coordinates[profile_axes[0]] = a
+        coordinates[profile_axes[1]] = b
+        return tuple(coordinates)
+
+    count = len(polygon)
+    points = [point(-half_extrusion, a, b) for a, b in polygon]
+    points += [point(half_extrusion, a, b) for a, b in polygon]
+    faces = [list(range(count)), list(range(count, count * 2))]
+    desired = []
+    negative = [0.0, 0.0, 0.0]
+    positive = [0.0, 0.0, 0.0]
+    negative[extrusion_axis], positive[extrusion_axis] = -1.0, 1.0
+    desired.extend([tuple(negative), tuple(positive)])
+
+    for index in range(count):
+        following = (index + 1) % count
+        faces.append([index, following, count + following, count + index])
+        da = polygon[following][0] - polygon[index][0]
+        db = polygon[following][1] - polygon[index][1]
+        outward = [0.0, 0.0, 0.0]
+        outward[profile_axes[0]] = db
+        outward[profile_axes[1]] = -da
+        desired.append(tuple(outward))
+
+    for index, face in enumerate(faces):
+        normal = _face_normal(points, face)
+        if sum(normal[i] * desired[index][i] for i in range(3)) < 0:
+            face.reverse()
+
+    counts = [len(face) for face in faces]
+    indices = [vertex for face in faces for vertex in face]
+    st = None
+    if uv_scale:
+        dimensions = (sx, sy, sz)
+        longest_axis = max(range(3), key=lambda axis: dimensions[axis])
+        st = []
+        for face in faces:
+            normal = _face_normal(points, face)
+            normal_axis = max(range(3), key=lambda axis: abs(normal[axis]))
+            tangent_axes = [axis for axis in range(3) if axis != normal_axis]
+            v_axis = longest_axis if longest_axis in tangent_axes else tangent_axes[1]
+            u_axis = next(axis for axis in tangent_axes if axis != v_axis)
+            for vertex in face:
+                p = points[vertex]
+                st.append((p[u_axis] / uv_scale + uv_offset[0],
+                           p[v_axis] / uv_scale + uv_offset[1]))
+    return points, counts, indices, st
 
 
 def make_tube(outer_d_x, outer_d_y, length, thickness, sides=TUBE_SIDES):
@@ -343,8 +531,10 @@ def material_params(obj):
     if t == "tube":
         # galvanised / plated steel scaffolding pipe
         return (0.30, 0.85) if obj.get("subType") == "plated" else (0.45, 0.75)
-    if t == "lumber":
+    if t in ("lumber", "board"):
         return (0.75, 0.0)
+    if t == "steelProfile":
+        return (0.35, 0.80)
     return (0.50, 0.10)
 
 
@@ -470,7 +660,8 @@ class UsdWriter:
         return out
 
 
-def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
+def build_usda(doc, skip_layer_names, recenter, wood_texture=None,
+               merge_by_material=False):
     layers = {l["id"]: l for l in doc.get("layers", [])}
     mesh_table = {m["meshId"]: m for m in doc.get("polygonMeshTable", [])}
 
@@ -495,11 +686,62 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
     w = UsdWriter()
     body_lines = []    # /Root/Geometry contents
     used_names = {}
+    merge_groups = {}
+    output_meshes = 0
 
     def unique(base):
         n = used_names.get(base, 0)
         used_names[base] = n + 1
         return base if n == 0 else f"{base}_{n}"
+
+    def add_mesh(prim, points, counts, indices, normals, st, material,
+                 translate, quat_xyzw, scale, merge_safe=True):
+        nonlocal output_meshes
+        w.account(points, translate, quat_xyzw, scale)
+
+        if merge_by_material and merge_safe:
+            key = (material, normals is not None, st is not None)
+            group = merge_groups.setdefault(key, {
+                "points": [], "counts": [], "indices": [],
+                "normals": [] if normals is not None else None,
+                "st": [] if st is not None else None,
+            })
+            index_offset = len(group["points"])
+            group["points"].extend(transform_points(
+                points, translate, quat_xyzw, scale))
+            group["counts"].extend(counts)
+            group["indices"].extend(index + index_offset for index in indices)
+            if normals is not None:
+                group["normals"].extend(transform_normals(normals, quat_xyzw, scale))
+            if st is not None:
+                group["st"].extend(st)
+            return
+
+        qw, qx, qy, qz = normalize_quat({
+            "x": quat_xyzw[0], "y": quat_xyzw[1],
+            "z": quat_xyzw[2], "w": quat_xyzw[3],
+        })
+        body_lines.extend(UsdWriter.mesh_header(prim, 8, material))
+        body_lines.append("        {")
+        body_lines.extend(UsdWriter.mesh_body(
+            points, counts, indices, normals, 12, material, st=st))
+        body_lines.append(
+            f"            float3 xformOp:translate = ({fmt(translate[0])}, "
+            f"{fmt(translate[1])}, {fmt(translate[2])})")
+        body_lines.append(
+            f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, "
+            f"{fmt(qy)}, {fmt(qz)})")
+        order = ["xformOp:translate", "xformOp:orient"]
+        if scale != (1.0, 1.0, 1.0):
+            body_lines.append(
+                f"            float3 xformOp:scale = ({fmt(scale[0])}, "
+                f"{fmt(scale[1])}, {fmt(scale[2])})")
+            order.append("xformOp:scale")
+        body_lines.append(
+            '            uniform token[] xformOpOrder = ['
+            + ", ".join(f'"{op}"' for op in order) + "]")
+        body_lines.append("        }")
+        output_meshes += 1
 
     for obj in objects:
         otype = obj.get("type")
@@ -507,7 +749,6 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
         pos = vec3(obj.get("position", {}))
         q = obj.get("quaternion", {})
         quat_xyzw = (q.get("x", 0.0), q.get("y", 0.0), q.get("z", 0.0), q.get("w", 1.0))
-        qw, qx, qy, qz = normalize_quat(q)
         col = obj.get("color", {})
         color = (float(col.get("r", 0.8)), float(col.get("g", 0.8)), float(col.get("b", 0.8)))
         rough, metal = material_params(obj)
@@ -538,43 +779,50 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
             ext = [max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)]
             scale = tuple(size[i] / ext[i] if ext[i] > 1e-9 and size[i] > 0 else 1.0
                           for i in range(3))
-            w.account(pts, pos, quat_xyzw, scale)
-
-            body_lines.extend(UsdWriter.mesh_header(prim, 8, mat))
-            body_lines.append("        {")
-            body_lines.extend(UsdWriter.mesh_body(pts, counts, indices, normals, 12, mat))
-            body_lines.append(f"            float3 xformOp:translate = ({fmt(pos[0])}, {fmt(pos[1])}, {fmt(pos[2])})")
-            body_lines.append(f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, {fmt(qy)}, {fmt(qz)})")
-            body_lines.append(f"            float3 xformOp:scale = ({fmt(scale[0])}, {fmt(scale[1])}, {fmt(scale[2])})")
-            body_lines.append('            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]')
-            body_lines.append("        }")
+            add_mesh(prim, pts, counts, indices, normals, None, mat,
+                     pos, quat_xyzw, scale, merge_safe=False)
             continue
 
-        if otype == "lumber":
+        if otype in ("lumber", "board", "steelProfile"):
             # Offset each board's UVs so the knots and rings do not line up
             # across a deck. Derived from the object's own position, so it stays
             # stable across runs instead of shuffling on every conversion.
             uv_off = (0.0, 0.0)
-            if textured:
+            if textured and otype != "steelProfile":
                 h = zlib.crc32(f"{pos[0]:.4f},{pos[1]:.4f},{pos[2]:.4f}".encode())
                 uv_off = ((h & 0xFFFF) / 0xFFFF, ((h >> 16) & 0xFFFF) / 0xFFFF)
-            pts, counts, indices, st = make_box(
-                *size, uv_scale=WOOD_TILE_METRES if textured else None,
-                uv_offset=uv_off)
+            box = make_cut_box if obj.get("edgeCuts") else make_box
+            kwargs = {
+                "uv_scale": WOOD_TILE_METRES if textured and otype != "steelProfile" else None,
+                "uv_offset": uv_off,
+            }
+            if box is make_cut_box:
+                corners = (BOARD_CUT_CORNERS if otype == "board"
+                           else LUMBER_CUT_CORNERS)
+                pts, counts, indices, st = box(
+                    *size, obj.get("edgeCuts"), corner_signs=corners, **kwargs)
+            else:
+                pts, counts, indices, st = box(*size, **kwargs)
         elif otype == "tube":
             pts, counts, indices, st = make_tube(size[0], size[1], size[2],
                                                  float(obj.get("thickness", 0.0024)))
         else:
             continue
 
-        w.account(pts, pos, quat_xyzw, (1.0, 1.0, 1.0))
-        body_lines.extend(UsdWriter.mesh_header(prim, 8, mat))
-        body_lines.append("        {")
-        body_lines.extend(UsdWriter.mesh_body(pts, counts, indices, None, 12, mat, st=st))
-        body_lines.append(f"            float3 xformOp:translate = ({fmt(pos[0])}, {fmt(pos[1])}, {fmt(pos[2])})")
-        body_lines.append(f"            quatf xformOp:orient = ({fmt(qw)}, {fmt(qx)}, {fmt(qy)}, {fmt(qz)})")
-        body_lines.append('            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]')
-        body_lines.append("        }")
+        add_mesh(prim, pts, counts, indices, None, st, mat,
+                 pos, quat_xyzw, (1.0, 1.0, 1.0),
+                 merge_safe=not bool(obj.get("edgeCuts")))
+
+    if merge_by_material:
+        for index, ((material, _, _), group) in enumerate(merge_groups.items()):
+            prim = f"Merged_{material}_{index:02d}"
+            body_lines.extend(UsdWriter.mesh_header(prim, 8, material))
+            body_lines.append("        {")
+            body_lines.extend(UsdWriter.mesh_body(
+                group["points"], group["counts"], group["indices"],
+                group["normals"], 12, material, st=group["st"]))
+            body_lines.append("        }")
+        output_meshes += len(merge_groups)
 
     if not body_lines:
         raise SystemExit("no renderable geometry found in this .cadiy4 file")
@@ -612,6 +860,7 @@ def build_usda(doc, skip_layer_names, recenter, wood_texture=None):
     stats = {
         "objects": len(objects),
         "meshes": len(w.protos),
+        "output_meshes": output_meshes,
         "materials": len(w.materials),
         "skipped": skipped,
         "size": tuple(w.bounds_max[i] - w.bounds_min[i] for i in range(3)),
@@ -691,6 +940,9 @@ def main():
     ap.add_argument("--no-texture", action="store_true",
                     help="use flat colours instead of generated wood grain on "
                          "lumber (textureId 1); the .cadiy4 file ships no images")
+    ap.add_argument("--merge-by-material", action="store_true",
+                    help="bake object transforms and merge meshes that share "
+                         "material and vertex-attribute layout")
     ap.add_argument("--keep-usda", action="store_true",
                     help="also write a human-readable .usda next to the .usdz")
     ap.add_argument("--check", action="store_true",
@@ -735,12 +987,14 @@ def main():
                 make_wood_texture(dst),
             )
 
-    usda, stats = build_usda(doc, skip, not args.no_recenter, wood_texture)
+    usda, stats = build_usda(
+        doc, skip, not args.no_recenter, wood_texture,
+        merge_by_material=args.merge_by_material)
 
     out = args.output or os.path.splitext(args.input)[0] + ".usdz"
     print(f"converting {os.path.basename(args.input)}")
     print(f"  {stats['objects']} objects, {stats['meshes']} source meshes, "
-          f"{stats['materials']} materials")
+          f"{stats['materials']} materials, {stats['output_meshes']} output meshes")
     print("  skipped: " + ", ".join(f"{k}={v}" for k, v in stats["skipped"].items()))
     print("  bounds: %.3f x %.3f x %.3f m" % stats["size"])
     path = package_usdz(usda, out, keep_usda=args.keep_usda, textures=textures)

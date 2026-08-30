@@ -17,7 +17,7 @@ python3 cadiy4_to_usdz.py "$SAMPLE" -o "$OUT" --check 2>&1 \
 
 # Expected object count is whatever the converter reported it wrote.
 EXPECTED=$(python3 cadiy4_to_usdz.py "$SAMPLE" -o "$OUT" 2>/dev/null \
-  | sed -n 's/^  \([0-9]*\) objects.*/\1/p')
+  | sed -n 's/.* \([0-9]*\) output meshes/\1/p')
 
 echo
 echo "== SceneKit load (expecting $EXPECTED geometry nodes)"
@@ -58,3 +58,23 @@ if abs(mn.y) > 0.001 {
 print(ok ? "PASS" : "FAIL")
 exit(ok ? 0 : 1)
 SWIFT
+
+echo
+echo "== merged conversion"
+MERGED_OUT=$(mktemp -d)/shelf-merged.usdz
+python3 cadiy4_to_usdz.py "$SAMPLE" -o "$MERGED_OUT" \
+  --merge-by-material --check 2>&1 \
+  | grep -v 'Coding Error\|connectableAPIBehavior'
+
+python3 - <<'PY'
+from cadiy4_to_usdz import make_cut_box
+
+points, counts, indices, _ = make_cut_box(
+    0.9, 0.012, 0.6,
+    [{"edgeIndex": 6, "mode": "cut", "faceADist": 0.9, "faceBDist": 0.6}],
+)
+assert len(points) == 6, len(points)
+assert len(counts) == 5, counts
+assert max(indices) < len(points)
+print("edge-cut triangular prism: PASS")
+PY

@@ -11,7 +11,7 @@ real-world scale when opened on an iPhone or iPad.
 ```
 $ python3 cadiy4_to_usdz.py samples/test-shelf.cadiy4 --check
 converting test-shelf.cadiy4
-  18 objects, 1 source meshes, 3 materials
+  18 objects, 1 source meshes, 3 materials, 18 output meshes
   skipped: annotation=2, layer=1, hidden=0, missing_mesh=0
   bounds: 0.600 x 0.519 x 0.300 m
   wrote /path/to/samples/test-shelf.usdz (98 KB)
@@ -42,6 +42,7 @@ python3 cadiy4_to_usdz.py INPUT.cadiy4 [-o OUTPUT.usdz] [options]
 | `--include-doll` | keep the 人型 scale-reference mannequin (dropped by default) |
 | `--skip-layer NAME` | drop another layer by name; repeatable |
 | `--no-texture` | flat colours instead of generated wood grain |
+| `--merge-by-material` | bake transforms and merge compatible meshes by material |
 | `--no-recenter` | keep the file's original origin |
 | `--keep-usda` | also write a readable `.usda` (plus `textures/`) beside the output |
 | `--check` | run `usdchecker --arkit` on the result |
@@ -115,6 +116,8 @@ Every object carries `position`, `quaternion` (x, y, z, w), `size`, `color`,
 | `type` | Handling |
 |---|---|
 | `lumber` | box with `size` as its outer extents (dimensional timber) |
+| `board` | sheet material with `size` as its outer extents |
+| `steelProfile` | rectangular steel section with `size` as its outer extents |
 | `tube` | hollow round pipe along local ±Z, bored out by `thickness` so cut ends look right |
 | `polygon` | indexed mesh fetched from `polygonMeshTable` via `meshRef` |
 | `dimension`, `comment` | annotations — no surface, so they are skipped |
@@ -160,6 +163,23 @@ a deck while still being stable from run to run.
 Use `--no-texture` for flat colour.
 
 ## Implementation notes
+
+**`--merge-by-material` reduces draw calls without changing the source scene.**
+Object transforms are baked into vertices, then meshes are grouped only when
+their material and vertex-attribute layouts match. Polygon meshes and objects
+with Cadiy `edgeCuts` stay separate so their authored normals, non-uniform
+scales, mitres, and triangular corner cuts retain their original transforms.
+This is an export-only optimisation: individual merged parts are no longer
+selectable as separate nodes in the resulting USDZ.
+
+For a large static AR scene this can turn hundreds of geometry nodes into a few
+dozen while preserving UVs and material bindings. Avoid using the option when a
+consumer needs to animate or address every source object independently.
+
+**Cadiy edge cuts are preserved.** `lumber` and `board` objects can carry
+`edgeCuts` describing a corner removed from the Y-Z end profile or X-Z board
+profile. The converter clips that profile before extrusion instead of emitting
+a plain rectangular box, so triangular sheets and mitred ends survive export.
 
 **Geometry is duplicated per object, not instanced.** The obvious optimisation
 is to write each `polygonMeshTable` entry once and reference it with

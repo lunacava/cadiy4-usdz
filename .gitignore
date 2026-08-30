@@ -7,3 +7,4 @@ __pycache__/
 *.usda
 textures/
 !docs/**
+.DS_Store
